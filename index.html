@@ -49,6 +49,9 @@ button.ghost,label.ghost{display:inline-flex;align-items:center;min-height:40px;
 .seg button{min-height:38px;padding:0 12px;background:transparent;border:0;border-left:1px solid var(--line);color:var(--ink);font:inherit;cursor:pointer}
 .seg button:first-child{border-left:0}
 .seg button[aria-pressed=true]{background:#e8ecf8;color:#10131b;font-weight:700}
+#dlg,#bye{position:fixed;inset:0;display:none;align-items:center;justify-content:center;z-index:60;background:rgba(0,0,0,.55)}#bye{background:#05060c;z-index:70}
+#dlg .box,#bye .box{background:#11152a;border:1px solid var(--line);border-radius:14px;padding:22px 24px;max-width:420px;text-align:center}
+#dlg .row,#bye .row{justify-content:center;margin-top:16px}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:rgba(10,12,20,.9);border:1px solid var(--line);border-radius:10px;padding:8px 14px;font-size:13px;display:none;z-index:30}
 </style>
 </head>
@@ -84,6 +87,8 @@ button.ghost,label.ghost{display:inline-flex;align-items:center;min-height:40px;
 
 <div id="movie"><canvas id="mcv" width="1280" height="720"></canvas></div>
 <div id="toast"></div>
+<div id="dlg"><div class="box"><div>게임을 종료할까요?</div><div class="row"><button class="pick" id="dlgYes">종료</button><button class="ghost" id="dlgNo">취소</button></div></div></div>
+<div id="bye"><div class="box"><div>게임을 종료했어요.</div><p class="note" id="byeNote">소리와 진행이 모두 멈췄어요. 앱 전환 화면에서 위로 쓸어 올리면 완전히 닫혀요.</p><div class="row"><button class="pick" id="byeAgain">다시 시작</button></div></div></div>
 
 <script>!function(t,e){"object"==typeof exports&&"object"==typeof module?module.exports=e():"function"==typeof define&&define.amd?define([],e):"object"==typeof exports?exports.fengari=e():t.fengari=e()}(window,function(){return function(t){var e={};function r(n){if(e[n])return e[n].exports;var a=e[n]={i:n,l:!1,exports:{}};return t[n].call(a.exports,a,a.exports,r),a.l=!0,a.exports}return r.m=t,r.c=e,r.d=function(t,e,n){r.o(t,e)||Object.defineProperty(t,e,{enumerable:!0,get:n})},r.r=function(t){"undefined"!=typeof Symbol&&Symbol.toStringTag&&Object.defineProperty(t,Symbol.toStringTag,{value:"Module"}),Object.defineProperty(t,"__esModule",{value:!0})},r.t=function(t,e){if(1&e&&(t=r(t)),8&e)return t;if(4&e&&"object"==typeof t&&t&&t.__esModule)return t;var n=Object.create(null);if(r.r(n),Object.defineProperty(n,"default",{enumerable:!0,value:t}),2&e&&"string"!=typeof t)for(var a in t)r.d(n,a,function(e){return t[e]}.bind(null,a));return n},r.n=function(t){var e=t&&t.__esModule?function(){return t.default}:function(){return t};return r.d(e,"a",e),e},r.o=function(t,e){return Object.prototype.hasOwnProperty.call(t,e)},r.p="",r(r.s=34)}([function(t,e,r){"use strict";
 /**
@@ -1800,8 +1805,8 @@ class Engine {
   }
   tag_CallMenu() { if (this.inButton || this.halted) return this.event('sysmenu.evt', '*lbl_menu_first', true); return this.jump('sysmenu.evt', '*lbl_menu_first', true); }
   tag_JumpMenu(a) { return this.jump('sysmenu.evt', this.str(a, 'label') || '*lbl_menu_first'); }
-  tag_ExitGame() { this.stack = []; return this.jump('title.evt', null); }
-  tag_ExitConfirm() {}
+  tag_ExitGame() { if (this.onExit) { this.halted = true; return this.onExit(); } this.stack = []; return this.jump('title.evt', null); }
+  tag_ExitConfirm() { if (this.onExitConfirm) this.onExitConfirm(); }
   tag_GetSaveDateData(a) {
     const n = Math.floor(this.num(a, 'number', 0)), d = this.store && this.store.saveInfo(n);
     this.setFlag(this.str(a, 'valiant'), d ? d.date : 'NULL');
@@ -2817,7 +2822,8 @@ function fit() {
 }
 addEventListener('resize', fit);
 function frame() {
-  if (E) {
+  if (exited) return;
+  if (E && !paused) {
     E.tick();
     ctx.setTransform(cvs.width / W, 0, 0, cvs.height / H, 0, 0);
     scene.draw(ctx, drawText);
@@ -2931,7 +2937,52 @@ setInterval(() => {
   if (store.systemDirty) store.saveSystem(E);
   if (E.readDirty) { E.readDirty = false; try { localStorage.setItem('furu.read', JSON.stringify([...E.readSet])); } catch {} }
 }, 3000);
-addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && E) { saveCfg(); store.saveSystem(E); try { localStorage.setItem('furu.read', JSON.stringify([...E.readSet])); } catch {} } });
+
+/* ---------------------------------------------------------------- background / exit */
+let paused = false, exited = false, moviePlayer = null;
+function persistAll() {
+  if (!E) return;
+  try { saveCfg(); store.saveSystem(E); localStorage.setItem('furu.read', JSON.stringify([...E.readSet])); } catch {}
+}
+function pauseAll() {
+  if (paused) return;
+  paused = true;
+  if (audio && audio.ctx && audio.ctx.state === 'running') audio.ctx.suspend().catch(() => {});
+  try { moviePlayer && moviePlayer.pause(); } catch {}
+  persistAll();
+}
+function resumeAll() {
+  if (!paused || exited) return;
+  paused = false;
+  if (moviePlayer) { try { moviePlayer.play(); } catch {} }
+  else if (audio && audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') pauseAll(); else resumeAll(); });
+addEventListener('pagehide', pauseAll);
+addEventListener('blur', () => { if (document.visibilityState === 'hidden') pauseAll(); });
+window.__wa2Pause = pauseAll;
+window.__wa2Resume = resumeAll;
+function askExit() { if (!exited) $('#dlg').style.display = 'flex'; }
+$('#dlgNo').onclick = () => { $('#dlg').style.display = 'none'; };
+$('#dlgYes').onclick = () => { $('#dlg').style.display = 'none'; exitGame(); };
+function exitGame() {
+  if (exited) return;
+  pauseAll(); exited = true;
+  if (E) { E.halted = true; E.wait = null; }
+  try { moviePlayer && moviePlayer.destroy(); } catch {}
+  try { audio && audio.ctx && audio.ctx.close(); } catch {}
+  if (window.WA2Native && window.WA2Native.exit) { try { window.WA2Native.exit(); return; } catch {} }
+  $('#game').style.display = 'none'; $('#movie').style.display = 'none'; $('#bye').style.display = 'flex';
+  try { window.close(); } catch {}
+}
+$('#byeAgain').onclick = () => location.reload();
+/** Android back key: close menus like a right click; on the title it asks to quit. */
+window.__wa2Back = () => {
+  if (!E || exited) return false;
+  if ($('#dlg').style.display === 'flex') { $('#dlg').style.display = 'none'; return true; }
+  if (E.frame && /^title\.evt$/i.test(E.frame.sc.name)) { askExit(); return true; }
+  E.rightClick(); return true;
+};
 
 /* ---------------------------------------------------------------- start */
 const { Library, Native } = FURUS;
@@ -3091,9 +3142,9 @@ async function playMovie(file, cancel) {
   if (audio && audio.ctx) audio.ctx.suspend().catch(() => {});
   await new Promise(resolve => {
     let player = null, done = false;
-    const finish = () => { if (done) return; done = true; try { player && player.destroy(); } catch {} box.style.display = 'none'; box.onclick = null; if (audio && audio.ctx) audio.ctx.resume().catch(() => {}); resolve(); };
+    const finish = () => { if (done) return; done = true; moviePlayer = null; try { player && player.destroy(); } catch {} box.style.display = 'none'; box.onclick = null; if (audio && audio.ctx) audio.ctx.resume().catch(() => {}); resolve(); };
     const t0 = performance.now();
-    player = new JSMpeg.Player('movie', { source: makePsSource(blob, () => (performance.now() - t0) / 1000), canvas: c, autoplay: true, loop: false, videoBufferSize: 4 << 20, audioBufferSize: 512 << 10, disableWebAssembly: true, onEnded: finish, volume: cfg.vMaster * cfg.vBgm });
+    player = moviePlayer = new JSMpeg.Player('movie', { source: makePsSource(blob, () => (performance.now() - t0) / 1000), canvas: c, autoplay: true, loop: false, videoBufferSize: 4 << 20, audioBufferSize: 512 << 10, disableWebAssembly: true, onEnded: finish, volume: cfg.vMaster * cfg.vBgm });
     // streaming sources never report an end: stop when the data ran out and playback caught up
     const watch = setInterval(() => { if (done) return clearInterval(watch); if (performance.now() - t0 > 97000) { clearInterval(watch); finish(); } }, 500);
     if (cancel) box.onclick = finish;
@@ -3124,6 +3175,7 @@ async function start(files) {
     E.applyCfg();
     scene.onFullscreen = on => { try { if (on) document.documentElement.requestFullscreen(); else if (document.fullscreenElement) document.exitFullscreen(); } catch {} };
     E.playMovie = playMovie;
+    E.onExit = exitGame; E.onExitConfirm = askExit;
     E.tag_CallLoad = () => {};
     store.loadSystem(E);
     $('#start').style.display = 'none'; $('#game').style.display = 'block'; fit();
