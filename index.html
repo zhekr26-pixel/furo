@@ -23,8 +23,8 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font:15px/1.6 "M
 .panel p{margin:6px 0;color:var(--mut)}
 .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
 label.pick,button.pick{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:12px;background:#c9d6ff;color:#10131b;font-weight:700;border:0;cursor:pointer;font:inherit;font-weight:700}
-label.pick input{display:none}
-button.ghost{min-height:40px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;cursor:pointer}
+label.pick input,label.ghost input{display:none}
+button.ghost,label.ghost{display:inline-flex;align-items:center;min-height:40px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;cursor:pointer}
 .note{font-size:13px;color:var(--mut)}
 #libList{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:4px 14px;margin:10px 0;font-size:13px}
 #libList .f{display:flex;justify-content:space-between;gap:8px;color:var(--mut)}
@@ -66,8 +66,8 @@ button.ghost{min-height:40px;padding:0 14px;border-radius:10px;border:1px solid 
       <div id="libList"></div>
       <div class="bar" id="libBar" hidden><i></i></div>
       <div class="row" id="libPicks">
-        <label class="pick" id="lDirWrap">게임 폴더 통째로<input id="lDir" type="file" webkitdirectory multiple></label>
-        <label class="pick">파일 고르기<input id="lFiles" type="file" multiple></label>
+        <label class="pick" id="lDirWrap">게임 폴더 고르기<input id="lDir" type="file" webkitdirectory multiple></label>
+        <label class="ghost">폴더가 안 골라지면 파일로<input id="lFiles" type="file" multiple></label>
       </div>
       <div class="row"><button class="pick" id="libGo" hidden>시작</button><button class="ghost" id="tmpToggle">복사하지 않고 이번만 열기</button><button class="ghost" id="libClear" hidden>저장한 파일 지우기</button></div>
     </div>
@@ -1812,11 +1812,59 @@ class Engine {
   }
   tag_SaveData(a) { if (this.store) this.store.save(Math.floor(this.num(a, 'number', 0)), this); }
   tag_DeleteSaveData(a) { if (this.store) this.store.remove(Math.floor(this.num(a, 'number', 0))); }
+  /** Script position for a save: the story position under any menu/button event. */
+  savePos() {
+    const fr = f => ({ sc: f.sc.name, pc: f.pc, loops: f.loops.map(l => ({ ...l })) });
+    let frame = this.frame, stack = this.stack, wait = null, msg = null;
+    const ei = stack.findIndex(f => f.event || f.halt);
+    if (ei >= 0) {
+      const ev = stack[ei];
+      if (!ev.event || !ev.frame) return null;
+      frame = ev.frame; stack = stack.slice(0, ei);
+      if (ev.wait && (ev.wait.kind === 'page' || ev.wait.kind === 'click')) {
+        wait = { kind: ev.wait.kind };
+        msg = { name: this.msg.name, text: this.msg.text.slice(), voice: this.msg.voice };
+      }
+    }
+    if (!frame || stack.some(f => f.event || f.halt)) return null;
+    const wins = [...this.scene.windows.values()].filter(w => w.open && (w.type === 'MES' || w.type === 'BTN')).map(w => [w.type, w.page]);
+    return { frame: fr(frame), stack: stack.map(fr), wait, msg, wins, scene: this.scene.snapshot(), bgm: this.audio && this.audio.music ? this.audio.music.file : null };
+  }
   tag_LoadData(a) {
     const n = Math.floor(this.num(a, 'number', 0));
-    if (!this.store || !this.store.load(n, this)) return;
-    const f = this.str(a, 'after_file'), l = this.str(a, 'after_label');
-    if (f || l) return this.jump(f || null, l || null, this.bool(a, 'call'));
+    const d = this.store && this.store.load(n, this);
+    if (!d) return;
+    return this.afterLoad(d.pos || null, this.str(a, 'after_file'), this.str(a, 'after_label'), this.bool(a, 'call'));
+  }
+  async afterLoad(pos, f, l, call) {
+    const fr = async x => ({ sc: await this.script(x.sc), pc: x.pc, loops: (x.loops || []).map(o => ({ ...o })) });
+    let frame = null, stack = [], wait = null;
+    try {
+      if (pos) {
+        frame = await fr(pos.frame);
+        for (const x of pos.stack || []) stack.push(await fr(x));
+        wait = pos.wait || null;
+        if (pos.scene) this.scene.restore(pos.scene);
+        for (const [t, p] of pos.wins || []) { const w = this.scene.peek(t, p); if (w && w.file !== undefined && !w.open) this.scene.openWindow(t, p, 0); }
+        if (pos.bgm && this.audio) this.audio.bgm(pos.bgm, { fade: 0 });
+        if (pos.msg) { this.msg = { name: pos.msg.name, text: pos.msg.text.slice(), voice: pos.msg.voice, typing: false }; }
+      } else {
+        // saves from older builds kept no position: restart the scenario file of the current flow point
+        const p = this.flow && this.flow.get(this.flagNum('E_NowFlowNo'));
+        if (p && p.file) frame = { sc: await this.script(p.file), pc: 0, loops: [] };
+        const mp = Math.floor(this.flagNum('T_MesWinNo')) || 0, w = this.scene.peek('MES', mp);
+        if (frame && w && w.file !== undefined && !w.open) this.scene.openWindow('MES', mp, 0);
+      }
+    } catch (e) { this.warn('load position', e && e.message); frame = null; }
+    this.history.length = 0; this.pageSnap = null; this.dropTargets = new Map();
+    if (!frame) { if (f || l) return this.jump(f || null, l || null, call); return; }
+    this.stack = stack;
+    if (f || l) {
+      this.stack.push({ event: true, frame, wait, halted: false, msg: null });
+      this.frame = frame;
+      return this.jump(f || null, l || null, false);
+    }
+    this.frame = frame; this.wait = wait;
   }
 }
 
@@ -2367,7 +2415,7 @@ Object.assign(Scene.prototype, {
       ctx.fillStyle = 'rgba(120,150,255,.25)'; ctx.fillRect(100, top + it.h - 2, 1080, 1);
     }
     ctx.restore();
-    if (text) text(ctx, { type: 'H', font: { size: 22, bold: 400 }, margin: [0, 0], area: [0, 0, 1000, 30], text: '대사를 누르면 그 장면으로 돌아가요 · ♪ 음성 다시 듣기 · 오른쪽 클릭으로 닫기', color: '#aab4d6' }, { x: 100, y: 20, w: 1000, h: 30 });
+    if (text) text(ctx, { type: 'H', font: { size: 22, bold: 400 }, margin: [0, 0], area: [0, 0, 1000, 30], text: '대사를 누르면 그 장면으로 돌아가요 · ♪ 음성 다시 듣기 · 길게 누르면 닫혀요', color: '#aab4d6' }, { x: 100, y: 20, w: 1000, h: 30 });
   },
 });
 
@@ -2643,7 +2691,6 @@ const $ = s => document.querySelector(s);
 const status = t => { $('#status').textContent = t; };
 const toast = (t, ms = 1800) => { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => { e.style.display = 'none'; }, ms); };
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-if (isIOS) $('#pickDirWrap').style.display = 'none';
 
 const cfg = JSON.parse(JSON.stringify(CFG_DEFAULT));
 try { const c = JSON.parse(localStorage.getItem('furu.cfg') || '{}'); Object.assign(cfg, c); if (!Array.isArray(cfg.ch) || cfg.ch.length !== 10) cfg.ch = CFG_DEFAULT.ch.slice(); } catch {}
@@ -2823,6 +2870,7 @@ cvs.addEventListener('pointerup', e => {
   const p = stagePt(e);
   if (d && d.panel) { scene.panelPointer('up', p.x, p.y); return; }
   if (d && d.moved) {
+    if (!d.item && !d.pan && e.pointerType !== 'mouse' && p.y - d.y0 > 70 && Math.abs(p.x - d.x0) < p.y - d.y0 && E.reading()) { E.tag_DispHistory(); return; }
     if (d.item) { if (!E.dropKeyword(p.x, p.y, d.item.it, d.item.i, d.item.w.page)) toast('키워드를 인물 위에 놓아 주세요.'); }
     return;
   }
@@ -2858,7 +2906,8 @@ const store = {
   newest(lo, hi) { let best = -1, bt = 0; for (let n = lo; n <= hi; n++) { const d = this.saveInfo(n); if (d && d.date > bt) { bt = d.date; best = n; } } return best; },
   save(n, E) {
     const flags = {}; for (const [k, v] of E.flags) if (!/^S_/.test(k)) flags[k] = v;
-    const d = { date: Date.now(), name: E.saveName, flags, play: (E.playMs || 0) + (E.playStart ? Date.now() - E.playStart : 0) };
+    let pos = null; try { pos = E.savePos ? E.savePos() : null; } catch {}
+    const d = { date: Date.now(), name: E.saveName, flags, pos, play: (E.playMs || 0) + (E.playStart ? Date.now() - E.playStart : 0) };
     try { localStorage.setItem(this.key(n), JSON.stringify(d)); } catch {}
     this.saveSystem(E);
   },
@@ -2868,7 +2917,7 @@ const store = {
     for (const k of [...E.flags.keys()]) if (!/^S_/.test(k)) E.flags.delete(k);
     for (const [k, v] of Object.entries(d.flags)) E.flags.set(k, v);
     E.playMs = d.play || 0; E.playStart = 0;
-    return true;
+    return d;
   },
   remove(n) { try { localStorage.removeItem(this.key(n)); } catch {} },
   flagsOf(n) { try { const d = JSON.parse(localStorage.getItem(this.key(n))); return d ? d.flags : null; } catch { return null; } },
@@ -2888,7 +2937,6 @@ addEventListener('visibilitychange', () => { if (document.visibilityState === 'h
 const { Library, Native } = FURUS;
 const useLib = !Native.on && Library.supported && !!window.FURU_APP;
 const GB = n => (n / 1073741824).toFixed(1) + 'GB';
-if (isIOS) { $('#pickDirWrap').style.display = 'none'; $('#lDirWrap').style.display = 'none'; }
 const asFiles = list => list.map(f => ({ name: f.name, blob: f }));
 $('#pickDir').addEventListener('change', e => start(asFiles([...e.target.files])));
 $('#pickFiles').addEventListener('change', e => start(asFiles([...e.target.files])));
